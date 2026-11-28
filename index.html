@@ -37,7 +37,10 @@
   #placeholder button { margin-top:18px; }
   canvas { display:block; touch-action:none; cursor:crosshair; max-width:100%; max-height:100%; }
 
-  aside { display:flex; flex-direction:column; gap:10px; min-height:0; overflow:auto; }
+  aside { display:flex; flex-direction:column; gap:10px; min-height:0; }
+  .scroll { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:10px; }
+  .actions { flex:none; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:12px 16px; }
+  .actions #status:empty { display:none; }
   .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:13px 16px; }
   .step { display:flex; align-items:center; gap:10px; margin:0 0 9px; font-weight:600; font-size:14px; }
   .step .n { width:24px; height:24px; border-radius:50%; background:var(--ink); color:#fff; display:grid; place-items:center; font-size:12px; font-weight:700; flex:none; }
@@ -67,7 +70,11 @@
   #status { font-size:13px; color:var(--muted); min-height:18px; margin-top:10px; line-height:1.4; }
   #status.ok { color:#2e9e5b; font-weight:500; }
   #status.err { color:#c0392b; }
-  #preview { width:100%; border:1px solid var(--line); border-radius:8px; background:#fff; display:none; margin-top:10px; }
+  #previews { display:none; gap:4px; margin-top:10px; }
+  #previews img { width:100%; border:1px solid var(--line); border-radius:4px; background:#fff; display:block; }
+  .row select { flex:1; min-width:0; }
+  button.icon { padding:9px 0; font-size:18px; line-height:1; flex:0 0 46px; }
+  #resInfo b { color:var(--ink); font-weight:600; }
 
   .modal-bg { position:fixed; inset:0; background:rgba(20,18,15,.55); display:none; align-items:center; justify-content:center; z-index:50; }
   .modal-bg.show { display:flex; }
@@ -90,7 +97,7 @@
 <header>
   <div class="logo">PR</div>
   <h1>Print Ref</h1>
-  <span class="sub">15 cm square on A4 · painting reference</span>
+  <span class="sub">Square painting references · 15 cm or tiled up to 50 cm</span>
 </header>
 
 <main>
@@ -108,6 +115,7 @@
 
   <aside>
     <input type="file" id="file" accept="image/*" hidden>
+    <div class="scroll">
 
     <div class="card active" id="card1">
       <div class="step"><span class="n">1</span>Choose a photo</div>
@@ -128,10 +136,12 @@
       <label for="size">Square size</label>
       <input type="range" id="size" min="5" max="100" value="100" disabled>
       <div class="row" style="margin-top:8px">
+        <button class="icon" id="rotLBtn" title="Rotate left" disabled>↺</button>
+        <button class="icon" id="rotRBtn" title="Rotate right" disabled>↻</button>
         <button id="centreBtn" disabled>Centre</button>
         <button id="maxBtn" disabled>Biggest</button>
       </div>
-      <div class="hint">Drag the square to move it, drag its corner to resize, or draw a new one anywhere on the photo.</div>
+      <div class="hint">Drag to move, drag the orange corner to resize, or draw a new square.</div>
     </div>
 
     <div class="card" id="card3">
@@ -139,22 +149,31 @@
       <label for="name">File name</label>
       <div class="name-wrap">
         <input type="text" id="name" placeholder="chair" autocomplete="off">
-        <span>.jpg</span>
+        <span id="ext">.jpg</span>
       </div>
-      <label for="dpi">Print quality</label>
-      <select id="dpi">
-        <option value="150">150 dpi — smaller file</option>
-        <option value="200" selected>200 dpi — recommended</option>
-        <option value="300">300 dpi — sharpest</option>
-      </select>
-      <div style="height:10px"></div>
+      <label for="printSize">Print size</label>
+      <select id="printSize"></select>
+      <div class="hint" id="resInfo"></div>
+      <div class="row" style="margin-top:8px">
+        <select id="dpi" title="Print quality">
+          <option value="150">150 dpi</option>
+          <option value="200" selected>200 dpi</option>
+          <option value="300">300 dpi</option>
+        </select>
+        <select id="format" title="Save as" hidden>
+          <option value="pdf" selected>One PDF</option>
+          <option value="jpg">Separate JPGs</option>
+        </select>
+      </div>
+      <div id="previews"></div>
+    </div>
+    </div>
+    <div class="actions">
       <button class="primary" id="createBtn" disabled>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="9" rx="2"/><path d="M6 14h12v7H6z"/></svg>
         Create print ref
       </button>
-      <div class="hint">You'll choose where to save — Drive, Downloads, etc.</div>
       <div id="status"></div>
-      <img id="preview" alt="A4 preview">
     </div>
   </aside>
 </main>
@@ -179,14 +198,19 @@
 <script>
 (() => {
   const A4_MM = [210, 297];
-  const SQUARE_MM = 150;
+  const MARGIN = 10;    // mm the printer can't reach, all round
+  const OVERLAP = 10;   // mm glue/tape strip on tiled sheets
+  const HEADER = 14;    // mm for the sheet label at the top
+  const SIZES = [150, 200, 250, 300, 400, 500];  // finished square sizes in mm; 150 = single sheet
 
   const $ = id => document.getElementById(id);
   const stage = $('stage'), cv = $('cv'), ctx = cv.getContext('2d');
   const fileInput = $('file'), sizeSlider = $('size'), centreBtn = $('centreBtn'), maxBtn = $('maxBtn');
-  const dpiSel = $('dpi'), nameInput = $('name'), createBtn = $('createBtn'), status = $('status'), preview = $('preview');
+  const dpiSel = $('dpi'), nameInput = $('name'), createBtn = $('createBtn'), status = $('status'), previews = $('previews');
+  const sizeSel = $('printSize'), formatSel = $('format');
 
   let img = null, scale = 1, sel = { x:0, y:0, s:0 }, drag = null;
+  const iw = () => img.naturalWidth || img.width, ih = () => img.naturalHeight || img.height;
   const HANDLE = 16;
 
   // ---------- loading ----------
@@ -212,7 +236,7 @@
       $('placeholder').hidden = true;
       cv.hidden = false;
       fitCanvas(); setMax(); enable(true);
-      preview.style.display = 'none';
+      previews.style.display = 'none';
       setStatus('');
       setCards(2);
       toast(`Loaded ${im.naturalWidth} × ${im.naturalHeight} px`);
@@ -227,26 +251,27 @@
       c.classList.toggle('active', n === active);
       c.classList.toggle('done', n < active);
     });
+    try { $('card' + active).scrollIntoView({ block:'nearest', behavior:'smooth' }); } catch {}
   }
-  function enable(on) { [sizeSlider, centreBtn, maxBtn, createBtn].forEach(el => el.disabled = !on); }
+  function enable(on) { [sizeSlider, centreBtn, maxBtn, createBtn, $('rotLBtn'), $('rotRBtn')].forEach(el => el.disabled = !on); }
 
   function fitCanvas() {
     const maxW = stage.clientWidth - 24, maxH = stage.clientHeight - 24;
-    scale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1);
-    cv.width = Math.round(img.naturalWidth * scale);
-    cv.height = Math.round(img.naturalHeight * scale);
+    scale = Math.min(maxW / iw(), maxH / ih(), 1);
+    cv.width = Math.round(iw() * scale);
+    cv.height = Math.round(ih() * scale);
     draw();
   }
   window.addEventListener('resize', () => { if (img) fitCanvas(); });
 
   // ---------- selection ----------
-  const maxSquare = () => Math.min(img.naturalWidth, img.naturalHeight);
+  const maxSquare = () => Math.min(iw(), ih());
   function setMax() { sel.s = maxSquare(); centre(); syncSlider(); }
-  function centre() { sel.x = (img.naturalWidth - sel.s) / 2; sel.y = (img.naturalHeight - sel.s) / 2; draw(); }
+  function centre() { sel.x = (iw() - sel.s) / 2; sel.y = (ih() - sel.s) / 2; draw(); }
   function clamp() {
     sel.s = Math.max(20, Math.min(sel.s, maxSquare()));
-    sel.x = Math.max(0, Math.min(sel.x, img.naturalWidth - sel.s));
-    sel.y = Math.max(0, Math.min(sel.y, img.naturalHeight - sel.s));
+    sel.x = Math.max(0, Math.min(sel.x, iw() - sel.s));
+    sel.y = Math.max(0, Math.min(sel.y, ih() - sel.s));
   }
   const syncSlider = () => sizeSlider.value = Math.round(sel.s / maxSquare() * 100);
 
@@ -259,8 +284,21 @@
   centreBtn.onclick = centre;
   maxBtn.onclick = setMax;
 
+  function rotate(dir) {          // dir: 1 = clockwise, -1 = anticlockwise
+    const W0 = iw(), H0 = ih(), o = { ...sel };
+    const c = document.createElement('canvas'); c.width = H0; c.height = W0;
+    const x = c.getContext('2d');
+    x.translate(c.width / 2, c.height / 2); x.rotate(dir * Math.PI / 2); x.drawImage(img, -W0 / 2, -H0 / 2);
+    img = c;
+    if (dir === 1) { sel.x = H0 - o.y - o.s; sel.y = o.x; } else { sel.x = o.y; sel.y = W0 - o.x - o.s; }
+    fitCanvas(); clamp(); syncSlider(); draw();
+  }
+  $('rotLBtn').onclick = () => rotate(-1);
+  $('rotRBtn').onclick = () => rotate(1);
+
   function draw() {
     if (!img) return;
+    updateInfo();
     ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.drawImage(img, 0, 0, cv.width, cv.height);
     const x = sel.x * scale, y = sel.y * scale, s = sel.s * scale;
@@ -324,41 +362,228 @@
     return b;
   }
 
-  async function createPrintRef() {
-    const dpi = parseInt(dpiSel.value, 10);
-    const W = mmToPx(A4_MM[0], dpi), H = mmToPx(A4_MM[1], dpi), S = mmToPx(SQUARE_MM, dpi);
+  // ---- print size / tiling plan ----
+  function plan(S) {
+    if (S <= 150) return { single:true, pages:1 };
+    const fit = (len, avail) => { for (let k = 1; k < 30; k++) if (len / k + (k > 1 ? OVERLAP : 0) <= avail + 1e-6) return k; return 99; };
+    const opts = [[210, 297, 'portrait'], [297, 210, 'landscape']].map(([pw, ph, orient]) => {
+      const aw = pw - 2 * MARGIN, ah = ph - 2 * MARGIN - HEADER;
+      const cols = fit(S, aw), rows = fit(S, ah);
+      return { single:false, pw, ph, orient, aw, ah, cols, rows, pages: cols * rows };
+    });
+    return opts[1].pages < opts[0].pages ? opts[1] : opts[0];
+  }
+  function fillSizes() {
+    let saved = 150; try { saved = parseInt(localStorage.getItem('pr_size'), 10) || 150; } catch {}
+    sizeSel.innerHTML = SIZES.map(S => {
+      const p = plan(S);
+      const label = p.single ? `${S/10} cm — 1 sheet` : `${S/10} cm — ${p.pages} sheets, tiled`;
+      return `<option value="${S}"${S === saved ? ' selected' : ''}>${label}</option>`;
+    }).join('');
+    sizeChanged();
+  }
+  function sizeChanged() {
+    const p = plan(+sizeSel.value);
+    formatSel.hidden = p.single;
+    $('ext').textContent = p.single ? '.jpg' : (formatSel.value === 'pdf' ? '.pdf' : '.jpg');
+    try { localStorage.setItem('pr_size', sizeSel.value); } catch {}
+    updateInfo();
+  }
+  sizeSel.onchange = sizeChanged;
+  formatSel.onchange = sizeChanged;
+  function updateInfo() {
+    const S = +sizeSel.value, p = plan(S);
+    let t = p.single ? 'Centred on a white A4.' : `${p.cols} × ${p.rows} sheets, 10 mm margins, 10 mm overlap strips for taping.`;
+    if (img) {
+      const eff = Math.round(sel.s / (S / 25.4));
+      const q = eff >= 150 ? 'sharp' : eff >= 100 ? 'good' : eff >= 60 ? 'fine for a painting reference' : 'will look soft — try a bigger square or a larger photo';
+      t += ` Your square is ${Math.round(sel.s)} px ≈ <b>${eff} dpi</b> at ${S/10} cm (${q}).`;
+    }
+    $('resInfo').innerHTML = t;
+  }
+
+  const cleanName = () => (nameInput.value || 'print-ref').trim().replace(/\.(jpe?g|pdf)$/i, '').replace(/[\\/:*?"<>|]/g, '-') || 'print-ref';
+  const toJpeg = async (canvas, dpi) => {
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.93));
+    return setJpegDpi(await blob.arrayBuffer(), dpi);
+  };
+
+  // ---- single 15 cm sheet (original behaviour) ----
+  async function buildSingle(S, dpi) {
+    const W = mmToPx(A4_MM[0], dpi), H = mmToPx(A4_MM[1], dpi), P = mmToPx(S, dpi);
     const out = document.createElement('canvas'); out.width = W; out.height = H;
     const c = out.getContext('2d');
     c.fillStyle = '#fff'; c.fillRect(0, 0, W, H);
     c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
-    c.drawImage(img, Math.round(sel.x), Math.round(sel.y), Math.round(sel.s), Math.round(sel.s), Math.round((W-S)/2), Math.round((H-S)/2), S, S);
+    c.drawImage(img, sel.x, sel.y, sel.s, sel.s, Math.round((W-P)/2), Math.round((H-P)/2), P, P);
+    return out;
+  }
 
-    const blob = await new Promise(r => out.toBlob(r, 'image/jpeg', 0.95));
-    const final = new Blob([setJpegDpi(await blob.arrayBuffer(), dpi)], { type:'image/jpeg' });
+  // ---- one tiled sheet ----
+  function buildTile(S, p, r, col, dpi, name) {
+    const k = dpi / 25.4, mm = v => v * k;                 // mm -> px
+    const W = Math.round(mm(p.pw)), H = Math.round(mm(p.ph));
+    const out = document.createElement('canvas'); out.width = W; out.height = H;
+    const c = out.getContext('2d');
+    c.fillStyle = '#fff'; c.fillRect(0, 0, W, H);
 
-    let name = (nameInput.value || 'print-ref').trim().replace(/[\\/:*?"<>|]/g, '-');
-    if (!/\.jpe?g$/i.test(name)) name += '.jpg';
+    const tw = S / p.cols, th = S / p.rows;
+    const ovR = col < p.cols - 1 ? OVERLAP : 0, ovB = r < p.rows - 1 ? OVERLAP : 0;
+    const x0 = col * tw, y0 = r * th, wmm = tw + ovR, hmm = th + ovB;      // region of the finished square, mm
+    const ox = MARGIN + (p.aw - wmm) / 2, oy = MARGIN + HEADER + (p.ah - hmm) / 2;  // placement on the sheet, mm
 
-    preview.src = URL.createObjectURL(final);
-    preview.style.display = 'block';
+    // picture
+    const f = sel.s / S;                                    // source px per mm
+    c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
+    c.drawImage(img, sel.x + x0 * f, sel.y + y0 * f, wmm * f, hmm * f, mm(ox), mm(oy), mm(wmm), mm(hmm));
 
-    const detail = `${W} × ${H} px at ${dpi} dpi, square ${S} px (${SQUARE_MM/10} cm)`;
+    // overlap strips: pale wash + dashed join line
+    c.fillStyle = 'rgba(255,255,255,0.5)';
+    if (ovR) c.fillRect(mm(ox + tw), mm(oy), mm(ovR), mm(hmm));
+    if (ovB) c.fillRect(mm(ox), mm(oy + th), mm(ovR ? tw : wmm), mm(ovB));
+    const dashed = (xa, ya, xb, yb) => {
+      c.lineWidth = Math.max(2, mm(0.35));
+      c.setLineDash([]); c.strokeStyle = '#fff'; c.beginPath(); c.moveTo(mm(xa), mm(ya)); c.lineTo(mm(xb), mm(yb)); c.stroke();
+      c.setLineDash([mm(2), mm(1.5)]); c.strokeStyle = '#000'; c.beginPath(); c.moveTo(mm(xa), mm(ya)); c.lineTo(mm(xb), mm(yb)); c.stroke();
+      c.setLineDash([]);
+    };
+    if (ovR) dashed(ox + tw, oy, ox + tw, oy + hmm);
+    if (ovB) dashed(ox, oy + th, ox + wmm, oy + th);
+    // tiny label inside strips
+    c.fillStyle = 'rgba(0,0,0,0.65)'; c.font = `500 ${mm(2.3)}px Inter, Arial, sans-serif`; c.textBaseline = 'middle';
+    if (ovR) { c.save(); c.translate(mm(ox + tw + ovR / 2), mm(oy + th / 2)); c.rotate(Math.PI / 2); c.textAlign = 'center'; c.fillText('OVERLAP — next sheet goes on top, edge on the dashed line', 0, 0); c.restore(); }
+    if (ovB) { c.textAlign = 'center'; c.fillText('OVERLAP — next sheet goes on top, edge on the dashed line', mm(ox + tw / 2), mm(oy + th + ovB / 2)); }
+
+    // corner trim marks (outside the picture)
+    c.strokeStyle = '#000'; c.lineWidth = Math.max(1, mm(0.2));
+    const gapX = (p.aw - wmm) / 2, gapY = (p.ah - hmm) / 2;
+    const lx = Math.min(5, gapX - 1), ly = Math.min(5, gapY - 1), g = 1.5;
+    [[ox, oy, -1, -1], [ox + wmm, oy, 1, -1], [ox, oy + hmm, -1, 1], [ox + wmm, oy + hmm, 1, 1]].forEach(([x, y, dx, dy]) => {
+      c.beginPath();
+      if (lx > g) { c.moveTo(mm(x + dx * g), mm(y)); c.lineTo(mm(x + dx * lx), mm(y)); }
+      if (ly > g) { c.moveTo(mm(x), mm(y + dy * g)); c.lineTo(mm(x), mm(y + dy * ly)); }
+      c.stroke();
+    });
+
+    // header: title, instructions, 5 cm scale check, sheet map
+    const n = r * p.cols + col + 1, L = MARGIN, T = MARGIN, R = p.pw - MARGIN;
+    const cell = Math.min(4, 11 / p.rows, 30 / p.cols);
+    const mapW = cell * p.cols, mapX = R - mapW;
+    for (let rr = 0; rr < p.rows; rr++) for (let cc = 0; cc < p.cols; cc++) {
+      c.fillStyle = (rr === r && cc === col) ? '#d9532b' : '#e6e3dd';
+      c.fillRect(mm(mapX + cc * cell + 0.3), mm(T + rr * cell + 0.3), mm(cell - 0.6), mm(cell - 0.6));
+    }
+    const sbR = mapX - 6, sbL = sbR - 50, sbY = T + 3;       // 50 mm scale bar
+    c.strokeStyle = '#000'; c.lineWidth = Math.max(2, mm(0.3));
+    c.beginPath(); c.moveTo(mm(sbL), mm(sbY)); c.lineTo(mm(sbR), mm(sbY));
+    c.moveTo(mm(sbL), mm(sbY - 1.5)); c.lineTo(mm(sbL), mm(sbY + 1.5));
+    c.moveTo(mm(sbR), mm(sbY - 1.5)); c.lineTo(mm(sbR), mm(sbY + 1.5)); c.stroke();
+    c.fillStyle = '#444'; c.textAlign = 'center'; c.textBaseline = 'top'; c.font = `500 ${mm(2.3)}px Inter, Arial, sans-serif`;
+    c.fillText('this line should measure exactly 5 cm', mm((sbL + sbR) / 2), mm(sbY + 1.6));
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic'; c.fillStyle = '#1f1d1a';
+    c.font = `700 ${mm(4)}px Inter, Arial, sans-serif`;
+    let title = `${name} — sheet ${n} of ${p.pages}`;
+    c.fillText(title, mm(L), mm(T + 4.5));
+    c.font = `400 ${mm(2.6)}px Inter, Arial, sans-serif`; c.fillStyle = '#555';
+    c.fillText(`Row ${r + 1}, column ${col + 1} · ${S/10} × ${S/10} cm when assembled · trim at the corner marks`, mm(L), mm(T + 10));
+    return out;
+  }
+
+  // ---- minimal PDF writer: one full-page JPEG per page ----
+  function makePdf(pages) {
+    const enc = new TextEncoder(), chunks = [], off = []; let len = 0;
+    const push = d => { const b = typeof d === 'string' ? enc.encode(d) : d; chunks.push(b); len += b.length; };
+    const obj = (num, fn) => { off[num] = len; push(`${num} 0 obj\n`); fn(); push('\nendobj\n'); };
+    push('%PDF-1.4\n'); push(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+    const P = i => 3 + i * 3, C = i => 4 + i * 3, I = i => 5 + i * 3, total = 3 + pages.length * 3;
+    obj(1, () => push('<< /Type /Catalog /Pages 2 0 R >>'));
+    obj(2, () => push(`<< /Type /Pages /Kids [${pages.map((_, i) => P(i) + ' 0 R').join(' ')}] /Count ${pages.length} >>`));
+    pages.forEach((pg, i) => {
+      obj(P(i), () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pg.wPt} ${pg.hPt}] /Resources << /XObject << /Im0 ${I(i)} 0 R >> >> /Contents ${C(i)} 0 R >>`));
+      const cs = `q ${pg.wPt} 0 0 ${pg.hPt} 0 0 cm /Im0 Do Q`;
+      obj(C(i), () => push(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream`));
+      obj(I(i), () => { push(`<< /Type /XObject /Subtype /Image /Width ${pg.w} /Height ${pg.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pg.jpeg.length} >>\nstream\n`); push(pg.jpeg); push('\nendstream'); });
+    });
+    const xref = len;
+    let x = `xref\n0 ${total}\n0000000000 65535 f \n`;
+    for (let k = 1; k < total; k++) x += String(off[k]).padStart(10, '0') + ' 00000 n \n';
+    push(x + `trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+
+  async function saveBlob(blob, name, desc, mime, exts) {
     if (window.showSaveFilePicker) {
       try {
-        const handle = await window.showSaveFilePicker({ suggestedName:name, types:[{ description:'JPEG image', accept:{ 'image/jpeg':['.jpg','.jpeg'] } }] });
-        const w = await handle.createWritable(); await w.write(final); await w.close();
-        setStatus(`Saved ${handle.name} — ${detail}`, 'ok'); toast('Saved ✓'); return;
-      } catch (err) {
-        if (err.name === 'AbortError') { setStatus('Save cancelled.'); return; }
-      }
+        const h = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: desc, accept: { [mime]: exts } }] });
+        const w = await h.createWritable(); await w.write(blob); await w.close();
+        return h.name;
+      } catch (err) { if (err.name === 'AbortError') return null; }
     }
-    const a = document.createElement('a'); a.href = preview.src; a.download = name; a.click();
-    setStatus(`Downloaded ${name} — ${detail}`, 'ok'); toast('Saved to Downloads ✓');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    return name + ' (Downloads)';
+  }
+
+  function showPreviews(blobs, cols) {
+    previews.innerHTML = '';
+    previews.style.display = 'grid';
+    previews.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    blobs.forEach(b => { const im = document.createElement('img'); im.src = URL.createObjectURL(b); previews.appendChild(im); });
+  }
+
+  async function createPrintRef() {
+    const dpi = parseInt(dpiSel.value, 10), S = +sizeSel.value, p = plan(S), base = cleanName();
+    try { await document.fonts.ready; } catch {}
+
+    if (p.single) {
+      const jpg = new Blob([await toJpeg(await buildSingle(S, dpi), dpi)], { type: 'image/jpeg' });
+      showPreviews([jpg], 1);
+      const saved = await saveBlob(jpg, base + '.jpg', 'JPEG image', 'image/jpeg', ['.jpg', '.jpeg']);
+      if (!saved) { setStatus('Save cancelled.'); return; }
+      setStatus(`Saved ${saved} — A4 at ${dpi} dpi with a ${S/10} cm square.`, 'ok'); toast('Saved ✓');
+      return;
+    }
+
+    const pages = [], blobs = [];
+    for (let r = 0; r < p.rows; r++) for (let col = 0; col < p.cols; col++) {
+      setStatus(`Building sheet ${pages.length + 1} of ${p.pages}…`);
+      await new Promise(res => setTimeout(res, 0));
+      const cnv = buildTile(S, p, r, col, dpi, base);
+      const jpeg = await toJpeg(cnv, dpi);
+      pages.push({ jpeg, w: cnv.width, h: cnv.height, wPt: +(p.pw * 72 / 25.4).toFixed(2), hPt: +(p.ph * 72 / 25.4).toFixed(2) });
+      blobs.push(new Blob([jpeg], { type: 'image/jpeg' }));
+    }
+    showPreviews(blobs, p.cols);
+    const tag = `${base}-${S/10}cm`;
+
+    if (formatSel.value === 'pdf') {
+      const saved = await saveBlob(makePdf(pages), tag + '.pdf', 'PDF document', 'application/pdf', ['.pdf']);
+      if (!saved) { setStatus('Save cancelled.'); return; }
+      setStatus(`Saved ${saved} — ${p.pages} A4 sheets. Print with Scale set to "Default" or 100% (not "Fit"), then check the 5 cm line.`, 'ok');
+      toast('Saved ✓'); return;
+    }
+
+    // separate JPGs: ask for a folder if we can
+    const names = blobs.map((_, i) => `${tag}-sheet${i + 1}of${p.pages}.jpg`);
+    if (window.showDirectoryPicker) {
+      try {
+        const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        for (let i = 0; i < blobs.length; i++) {
+          const fh = await dir.getFileHandle(names[i], { create: true });
+          const w = await fh.createWritable(); await w.write(blobs[i]); await w.close();
+        }
+        setStatus(`Saved ${blobs.length} sheets to "${dir.name}" (${names[0]} …). Print at 100%.`, 'ok'); toast('Saved ✓'); return;
+      } catch (err) { if (err.name === 'AbortError') { setStatus('Save cancelled.'); return; } }
+    }
+    for (let i = 0; i < blobs.length; i++) {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blobs[i]); a.download = names[i]; a.click();
+      await new Promise(res => setTimeout(res, 400));
+    }
+    setStatus(`Downloaded ${blobs.length} sheets to Downloads.`, 'ok');
   }
 
   createBtn.onclick = () => {
     if (!img) return;
-    setCards(3); createBtn.disabled = true; setStatus('Building A4…');
+    setCards(3); createBtn.disabled = true; setStatus('Building…');
     createPrintRef().catch(e => setStatus('Something went wrong: ' + e.message, 'err')).finally(() => createBtn.disabled = false);
   };
   nameInput.addEventListener('keydown', e => { if (e.key === 'Enter' && !createBtn.disabled) createBtn.click(); });
@@ -478,6 +703,8 @@
       pickAbort = null;
     }
   };
+
+  fillSizes();
 
   // ---------- PWA ----------
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
