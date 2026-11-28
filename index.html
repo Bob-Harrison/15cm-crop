@@ -6,7 +6,6 @@
 <meta name="theme-color" content="#1f1d1a">
 <title>Print Ref</title>
 <link rel="manifest" href="manifest.json">
-<script src="https://accounts.google.com/gsi/client" async defer></script>
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -77,6 +76,8 @@
   .modal p { margin:0 0 14px; color:var(--muted); font-size:14px; line-height:1.5; }
   .modal .spin { width:22px; height:22px; border:3px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; display:inline-block; vertical-align:middle; margin-right:8px; }
   @keyframes spin { to { transform:rotate(360deg); } }
+  a.btn { font:inherit; font-weight:600; font-size:15px; padding:11px 14px; border-radius:10px; border:1.5px solid var(--line); background:var(--soft); color:var(--ink); text-decoration:none; display:inline-flex; align-items:center; justify-content:center; flex:1; }
+  a.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   button.google { background:#fff; border-color:#dadce0; }
   button.google svg { width:20px; height:20px; }
   .gear { width:auto; padding:6px 9px; font-size:12px; font-weight:500; color:var(--muted); background:none; border:none; margin-left:auto; }
@@ -162,8 +163,8 @@
 <div class="modal-bg" id="modal">
   <div class="modal">
     <h3 id="modalTitle">Pick a photo in Google Photos</h3>
-    <p id="modalText"><span class="spin"></span>A Google Photos tab has opened. Choose one photo there and press <b>Done</b> — it will appear here automatically.</p>
-    <button id="modalCancel">Cancel</button>
+    <p id="modalText"></p>
+    <div class="row" id="modalButtons"></div>
   </div>
 </div>
 <div class="modal-bg" id="setup">
@@ -365,11 +366,12 @@
   function setStatus(t, cls) { status.textContent = t; status.className = cls || ''; }
   let tt; function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), 2200); }
 
-  // ---------- Google Photos (Picker API) ----------
+  // ---------- Google Photos (Picker API, no pop-ups) ----------
   const DEFAULT_CLIENT_ID = '400121007911-v2ulirhuuvguoca8tgph30a55vu01f78.apps.googleusercontent.com';
   const SCOPE = 'https://www.googleapis.com/auth/photospicker.mediaitems.readonly';
   const API = 'https://photospicker.googleapis.com/v1';
-  let token = null, tokenExp = 0, pickAbort = null;
+  const REDIRECT_URI = location.origin + location.pathname.replace(/index\.html$/, '');
+  let pickAbort = null;
 
   const getClientId = () => { try { return localStorage.getItem('gp_client_id') || DEFAULT_CLIENT_ID; } catch { return DEFAULT_CLIENT_ID; } };
   const setupBox = $('setup'), modal = $('modal');
@@ -377,47 +379,88 @@
   $('setupCancel').onclick = () => setupBox.classList.remove('show');
   $('setupSave').onclick = () => { try { localStorage.setItem('gp_client_id', $('clientIdInput').value.trim()); } catch {} setupBox.classList.remove('show'); toast('Saved'); };
 
+  // Token storage (survives the sign-in round trip)
   function getToken() {
-    return new Promise((resolve, reject) => {
-      if (token && Date.now() < tokenExp - 60000) return resolve(token);
-      if (!window.google || !google.accounts) return reject(new Error('Google sign-in library not loaded — check your connection.'));
-      const tc = google.accounts.oauth2.initTokenClient({
-        client_id: getClientId(), scope: SCOPE,
-        callback: r => { if (r.error) return reject(new Error(r.error_description || r.error)); token = r.access_token; tokenExp = Date.now() + (r.expires_in || 3600) * 1000; resolve(token); },
-        error_callback: e => reject(new Error(e.message || e.type || 'Sign-in cancelled'))
-      });
-      tc.requestAccessToken({ prompt: token ? '' : 'consent' });
-    });
+    try { const t = JSON.parse(sessionStorage.getItem('gp_token') || 'null'); if (t && Date.now() < t.exp - 60000) return t.v; } catch {}
+    return null;
   }
-  const gfetch = (url, opt = {}) => fetch(url, { ...opt, headers: { Authorization: 'Bearer ' + token, ...(opt.headers || {}) } });
+  function saveToken(v, expiresIn) { try { sessionStorage.setItem('gp_token', JSON.stringify({ v, exp: Date.now() + (parseInt(expiresIn,10) || 3600) * 1000 })); } catch {} }
+  function clearToken() { try { sessionStorage.removeItem('gp_token'); } catch {} }
+
+  // Full-page sign-in (implicit flow): no pop-up windows involved.
+  function signIn() {
+    try { sessionStorage.setItem('gp_resume', '1'); } catch {}
+    const u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    u.searchParams.set('client_id', getClientId());
+    u.searchParams.set('redirect_uri', REDIRECT_URI);
+    u.searchParams.set('response_type', 'token');
+    u.searchParams.set('scope', SCOPE);
+    u.searchParams.set('include_granted_scopes', 'true');
+    u.searchParams.set('state', 'photos');
+    location.assign(u.toString());
+  }
+  // Handle the return trip
+  (function handleAuthReturn() {
+    if (!location.hash || location.hash.length < 2) return;
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get('state') !== 'photos') return;
+    history.replaceState(null, '', location.pathname + location.search);
+    if (h.get('access_token')) { saveToken(h.get('access_token'), h.get('expires_in')); setTimeout(() => $('photosBtn').click(), 300); }
+    else setTimeout(() => showModal("Google sign-in didn't complete", '<span style="color:#c0392b">' + (h.get('error_description') || h.get('error') || 'Unknown error') + '</span>', [{ label:'Close', onClick:hideModal }]), 300);
+  })();
+
+  const gfetch = (url, opt = {}) => fetch(url, { ...opt, headers: { Authorization: 'Bearer ' + getToken(), ...(opt.headers || {}) } });
   const secs = v => (parseFloat(v) || 3) * 1000;
   const sleep = (ms, signal) => new Promise((res, rej) => { const t = setTimeout(res, ms); signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('cancelled', 'AbortError')); }, { once: true }); });
 
+  function showModal(title, html, buttons) {
+    $('modalTitle').textContent = title;
+    $('modalText').innerHTML = html;
+    const bar = $('modalButtons'); bar.innerHTML = '';
+    buttons.forEach(b => {
+      let el;
+      if (b.href) { el = document.createElement('a'); el.href = b.href; el.target = '_blank'; el.rel = 'noopener'; el.className = 'btn ' + (b.cls || ''); el.textContent = b.label; el.addEventListener('click', () => b.onClick && b.onClick()); }
+      else { el = document.createElement('button'); el.textContent = b.label; if (b.cls) el.className = b.cls; el.onclick = b.onClick; }
+      bar.appendChild(el);
+    });
+    modal.classList.add('show');
+  }
+  const hideModal = () => modal.classList.remove('show');
+
   $('photosBtn').onclick = async () => {
-    if (!getClientId()) { $('gearBtn').click(); setStatus('Add your Google client ID first (⚙ setup).', 'err'); return; }
-    // Open the tab synchronously so the popup isn't blocked, then point it at the picker.
-    const win = window.open('about:blank', '_blank');
+    if (!getClientId()) { $('gearBtn').click(); return; }
+    if (!getToken()) { signIn(); return; }
+    try { sessionStorage.removeItem('gp_resume'); } catch {}
     pickAbort = new AbortController(); const signal = pickAbort.signal;
+    const cancel = () => { pickAbort && pickAbort.abort(); hideModal(); };
     let session = null;
     try {
-      await getToken();
-      const r = await gfetch(`${API}/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pickingConfig: { maxItemCount: '1' } }) });
-      if (!r.ok) throw new Error('Could not start a Google Photos session (' + r.status + ').');
+      showModal('Connecting to Google Photos', '<span class="spin"></span>One moment…', [{ label:'Cancel', onClick:cancel }]);
+      const r = await gfetch(`${API}/sessions`, { method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify({ pickingConfig:{ maxItemCount:'1' } }) });
+      if (r.status === 401) { clearToken(); signIn(); return; }
+      if (!r.ok) {
+        const t = await r.text().catch(() => '');
+        throw new Error(r.status === 403 ? 'Google refused (403). In the Cloud console check that the Google Photos Picker API is enabled for this project.' : `Could not start a Google Photos session (${r.status}). ${t.slice(0,200)}`);
+      }
       session = await r.json();
-      if (win) win.location = session.pickerUri; else window.open(session.pickerUri, '_blank');
-      modal.classList.add('show');
+      await new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('cancelled','AbortError')), { once:true });
+        showModal('Ready', 'Click below to open your Google Photos library. Pick <b>one</b> photo there and press <b>Done</b> — it will appear here automatically.',
+          [{ label:'Cancel', onClick:cancel }, { label:'Open Google Photos', cls:'primary', href: session.pickerUri + '/autoclose', onClick: resolve }]);
+      });
+      showModal('Waiting for your photo', '<span class="spin"></span>Choose a photo in the Google Photos window and press <b>Done</b>.', [{ label:'Cancel', onClick:cancel }]);
       let interval = secs(session.pollingConfig && session.pollingConfig.pollInterval);
-      const deadline = Date.now() + secs(session.pollingConfig && session.pollingConfig.timeoutIn || '600s');
-      while (!signal.aborted) {
+      const deadline = Date.now() + secs((session.pollingConfig && session.pollingConfig.timeoutIn) || '600s');
+      while (true) {
         await sleep(interval, signal);
         const g = await gfetch(`${API}/sessions/${session.id}`, { signal });
-        if (!g.ok) throw new Error('Lost the Google Photos session.');
+        if (!g.ok) throw new Error('Lost the Google Photos session (' + g.status + ').');
         const st = await g.json();
         if (st.mediaItemsSet) break;
         if (st.pollingConfig && st.pollingConfig.pollInterval) interval = secs(st.pollingConfig.pollInterval);
         if (Date.now() > deadline) throw new Error('Timed out waiting for a photo.');
       }
-      $('modalText').innerHTML = '<span class="spin"></span>Downloading your photo…';
+      showModal('Downloading', '<span class="spin"></span>Fetching your photo at full size…', [{ label:'Cancel', onClick:cancel }]);
       const l = await gfetch(`${API}/mediaItems?sessionId=${encodeURIComponent(session.id)}&pageSize=1`, { signal });
       const items = (await l.json()).mediaItems || [];
       if (!items.length) throw new Error('No photo was selected.');
@@ -425,19 +468,16 @@
       const resp = await gfetch(mf.baseUrl + '=d', { signal });
       if (!resp.ok) throw new Error('Could not download the photo (' + resp.status + ').');
       const blob = await resp.blob();
-      try { if (win && !win.closed) win.close(); } catch {}
+      hideModal();
       loadFile(new File([blob], mf.filename || 'photo.jpg', { type: mf.mimeType || blob.type || 'image/jpeg' }));
     } catch (e) {
-      if (e.name !== 'AbortError') setStatus(e.message, 'err');
-      try { if (win && !win.closed) win.close(); } catch {}
+      if (e.name === 'AbortError') hideModal();
+      else { showModal("Google Photos didn't work", '<span style="color:#c0392b">' + (e.message || e) + '</span>', [{ label:'Close', onClick:hideModal }]); setStatus(e.message, 'err'); }
     } finally {
-      modal.classList.remove('show');
-      $('modalText').innerHTML = '<span class="spin"></span>A Google Photos tab has opened. Choose one photo there and press <b>Done</b> — it will appear here automatically.';
-      if (session) gfetch(`${API}/sessions/${session.id}`, { method: 'DELETE' }).catch(() => {});
+      if (session) gfetch(`${API}/sessions/${session.id}`, { method:'DELETE' }).catch(() => {});
       pickAbort = null;
     }
   };
-  $('modalCancel').onclick = () => { if (pickAbort) pickAbort.abort(); };
 
   // ---------- PWA ----------
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
