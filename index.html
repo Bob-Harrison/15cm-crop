@@ -74,6 +74,14 @@
   #previews img { width:100%; border:1px solid var(--line); border-radius:4px; background:#fff; display:block; }
   .row select { flex:1; min-width:0; }
   button.icon { padding:9px 0; font-size:18px; line-height:1; flex:0 0 46px; }
+  .tilt-head { display:flex; align-items:center; gap:8px; margin:10px 0 0; }
+  .tilt-head label { margin:0; }
+  #tiltVal { font-size:13px; font-weight:600; font-variant-numeric:tabular-nums; color:var(--ink); }
+  button.link { width:auto; margin-left:auto; padding:2px 4px; font-size:12.5px; font-weight:500; color:var(--accent); background:none; border:none; }
+  button.link:hover:not(:disabled) { background:none; text-decoration:underline; }
+  .tilt-row { align-items:center; }
+  .tilt-row input[type=range] { flex:1; min-width:0; margin:0; }
+  button.nudge { flex:0 0 36px; padding:5px 0; font-size:17px; line-height:1; }
   #resInfo b { color:var(--ink); font-weight:600; }
 
   .modal-bg { position:fixed; inset:0; background:rgba(20,18,15,.55); display:none; align-items:center; justify-content:center; z-index:50; }
@@ -135,13 +143,23 @@
       <div class="step"><span class="n">2</span>Frame the square</div>
       <label for="size">Square size</label>
       <input type="range" id="size" min="5" max="100" value="100" disabled>
+      <div class="tilt-head">
+        <label for="tilt">Straighten</label>
+        <span id="tiltVal">0°</span>
+        <button class="link" id="tiltReset" disabled>Reset</button>
+      </div>
+      <div class="row tilt-row">
+        <button class="nudge" id="tiltL" title="Tilt anticlockwise 0.1° (hold to keep going)" disabled>−</button>
+        <input type="range" id="tilt" min="-15" max="15" step="0.1" value="0" disabled>
+        <button class="nudge" id="tiltR" title="Tilt clockwise 0.1° (hold to keep going)" disabled>+</button>
+      </div>
       <div class="row" style="margin-top:8px">
         <button class="icon" id="rotLBtn" title="Rotate left" disabled>↺</button>
         <button class="icon" id="rotRBtn" title="Rotate right" disabled>↻</button>
         <button id="centreBtn" disabled>Centre</button>
         <button id="maxBtn" disabled>Biggest</button>
       </div>
-      <div class="hint">Drag to move, drag the orange corner to resize, or draw a new square.</div>
+      <div class="hint">Drag to move, drag the orange corner to resize, or draw a new square. To straighten, slide until an edge in the photo runs along the grid lines.</div>
     </div>
 
     <div class="card" id="card3">
@@ -207,11 +225,57 @@
   const stage = $('stage'), cv = $('cv'), ctx = cv.getContext('2d');
   const fileInput = $('file'), sizeSlider = $('size'), centreBtn = $('centreBtn'), maxBtn = $('maxBtn');
   const dpiSel = $('dpi'), nameInput = $('name'), createBtn = $('createBtn'), status = $('status'), previews = $('previews');
-  const sizeSel = $('printSize'), formatSel = $('format');
+  const sizeSel = $('printSize'), formatSel = $('format'), tiltSlider = $('tilt');
 
-  let img = null, scale = 1, sel = { x:0, y:0, s:0 }, drag = null;
-  const iw = () => img.naturalWidth || img.width, ih = () => img.naturalHeight || img.height;
-  const HANDLE = 16;
+  // img = the photo (after any 90° turns), full resolution.
+  // tilt = straighten angle in degrees (clockwise +). The "working image" the square sits on is the
+  // photo rotated by tilt and trimmed to the biggest rectangle with no empty corners; iw()/ih() are its size.
+  let img = null, preview = null, tilt = 0, work = { w:0, h:0 };
+  let scale = 1, sel = { x:0, y:0, s:0 }, drag = null, gridOn = false;
+  const srcW = () => img.naturalWidth || img.width, srcH = () => img.naturalHeight || img.height;
+  const iw = () => work.w, ih = () => work.h;
+  const HANDLE = 16, MAX_TILT = 15;
+
+  // biggest axis-aligned rectangle inside a w×h rectangle rotated by a (radians)
+  function innerRect(w, h, a) {
+    const s = Math.abs(Math.sin(a)), c = Math.abs(Math.cos(a));
+    if (s < 1e-9) return [w, h];
+    const long = Math.max(w, h), short = Math.min(w, h);
+    if (short <= 2 * s * c * long || Math.abs(s - c) < 1e-9) {
+      const x = short / 2;
+      return w >= h ? [x / s, x / c] : [x / c, x / s];
+    }
+    const c2 = c * c - s * s;
+    return [(w * c - h * s) / c2, (h * c - w * s) / c2];
+  }
+  function computeWork() {
+    if (!tilt) { work = { w: srcW(), h: srcH() }; return; }
+    const [w, h] = innerRect(srcW(), srcH(), tilt * Math.PI / 180);
+    work = { w: Math.max(20, Math.floor(w) - 2), h: Math.max(20, Math.floor(h) - 2) };  // 1 px safety so no edge pixels sneak in
+  }
+  function setSource(src) {
+    img = src;
+    const k = Math.min(1, 2400 / Math.max(srcW(), srcH()));   // lighter copy for the on-screen view
+    if (k < 1) {
+      preview = document.createElement('canvas');
+      preview.width = Math.round(srcW() * k); preview.height = Math.round(srcH() * k);
+      const p = preview.getContext('2d'); p.imageSmoothingQuality = 'high';
+      p.drawImage(img, 0, 0, preview.width, preview.height);
+    } else preview = img;
+    computeWork();
+  }
+  // Draw region (sx,sy,sw,sh) of the working image into (dx,dy,dw,dh) on context c.
+  function drawWork(c, sx, sy, sw, sh, dx, dy, dw, dh, source = img) {
+    const f = (source.naturalWidth || source.width) / srcW();   // source px per full-res px
+    if (!tilt) { c.drawImage(source, sx * f, sy * f, sw * f, sh * f, dx, dy, dw, dh); return; }
+    const k = dw / sw;
+    c.save();
+    c.beginPath(); c.rect(dx, dy, dw, dh); c.clip();
+    c.translate(dx - sx * k, dy - sy * k); c.scale(k, k);    // now in working-image pixels
+    c.translate(iw() / 2, ih() / 2); c.rotate(tilt * Math.PI / 180);
+    c.drawImage(source, -srcW() / 2, -srcH() / 2, srcW(), srcH());
+    c.restore();
+  }
 
   // ---------- loading ----------
   $('openBtn').onclick = $('openBtn2').onclick = () => fileInput.click();
@@ -231,7 +295,8 @@
     const im = new Image();
     im.onload = () => {
       URL.revokeObjectURL(url);
-      img = im;
+      tilt = 0; showTilt();
+      setSource(im);
       nameInput.value = file.name.replace(/\.[^.]+$/, '');
       $('placeholder').hidden = true;
       cv.hidden = false;
@@ -253,7 +318,7 @@
     });
     try { $('card' + active).scrollIntoView({ block:'nearest', behavior:'smooth' }); } catch {}
   }
-  function enable(on) { [sizeSlider, centreBtn, maxBtn, createBtn, $('rotLBtn'), $('rotRBtn')].forEach(el => el.disabled = !on); }
+  function enable(on) { [sizeSlider, centreBtn, maxBtn, createBtn, $('rotLBtn'), $('rotRBtn'), tiltSlider, $('tiltL'), $('tiltR'), $('tiltReset')].forEach(el => el.disabled = !on); }
 
   function fitCanvas() {
     const maxW = stage.clientWidth - 24, maxH = stage.clientHeight - 24;
@@ -285,25 +350,73 @@
   maxBtn.onclick = setMax;
 
   function rotate(dir) {          // dir: 1 = clockwise, -1 = anticlockwise
-    const W0 = iw(), H0 = ih(), o = { ...sel };
-    const c = document.createElement('canvas'); c.width = H0; c.height = W0;
+    const W0 = iw(), H0 = ih(), o = { ...sel };            // working image before the turn
+    const pw = srcW(), ph = srcH();
+    const c = document.createElement('canvas'); c.width = ph; c.height = pw;
     const x = c.getContext('2d');
-    x.translate(c.width / 2, c.height / 2); x.rotate(dir * Math.PI / 2); x.drawImage(img, -W0 / 2, -H0 / 2);
-    img = c;
+    x.translate(c.width / 2, c.height / 2); x.rotate(dir * Math.PI / 2); x.drawImage(img, -pw / 2, -ph / 2);
+    setSource(c);                                           // straighten angle carries over unchanged
     if (dir === 1) { sel.x = H0 - o.y - o.s; sel.y = o.x; } else { sel.x = o.y; sel.y = W0 - o.x - o.s; }
     fitCanvas(); clamp(); syncSlider(); draw();
   }
   $('rotLBtn').onclick = () => rotate(-1);
   $('rotRBtn').onclick = () => rotate(1);
 
+  // ---------- straighten ----------
+  const fmtTilt = d => d === 0 ? '0°' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(1) + '°';
+  function showTilt() { tiltSlider.value = tilt; $('tiltVal').textContent = fmtTilt(tilt); }
+  let gridTimer;
+  function flashGrid() { gridOn = true; clearTimeout(gridTimer); gridTimer = setTimeout(() => { gridOn = false; draw(); }, 1500); }
+  function setTilt(deg) {
+    if (!img) return;
+    deg = Math.round(Math.max(-MAX_TILT, Math.min(MAX_TILT, deg)) * 10) / 10;
+    if (Object.is(deg, -0)) deg = 0;
+    flashGrid();
+    if (deg === tilt) { showTilt(); draw(); return; }
+    const W0 = iw(), H0 = ih(), wasMax = sel.s >= maxSquare() - 0.5;
+    const cx = sel.x + sel.s / 2 - W0 / 2, cy = sel.y + sel.s / 2 - H0 / 2;   // square centre, relative to image centre
+    tilt = deg; computeWork(); showTilt();
+    if (wasMax) sel.s = maxSquare();
+    sel.x = iw() / 2 + cx - sel.s / 2; sel.y = ih() / 2 + cy - sel.s / 2;
+    clamp(); syncSlider(); fitCanvas();
+  }
+  tiltSlider.oninput = () => setTilt(parseFloat(tiltSlider.value));
+  tiltSlider.addEventListener('pointerdown', () => { flashGrid(); draw(); });
+  $('tiltReset').onclick = () => setTilt(0);
+  // − / + nudge 0.1°, and keep going while held down
+  [['tiltL', -0.1], ['tiltR', 0.1]].forEach(([id, step]) => {
+    const b = $(id); let t1, t2;
+    const stop = () => { clearTimeout(t1); clearInterval(t2); };
+    b.addEventListener('pointerdown', e => {
+      if (b.disabled) return;
+      e.preventDefault(); setTilt(tilt + step);
+      t1 = setTimeout(() => { t2 = setInterval(() => setTilt(tilt + step), 70); }, 420);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, stop));
+    b.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setTilt(tilt + step); } });
+  });
+
+  function drawGrid() {
+    const n = 14, gap = Math.max(cv.width, cv.height) / n;
+    ctx.lineWidth = 1;
+    for (const [style, off] of [['rgba(0,0,0,0.28)', 1], ['rgba(255,255,255,0.7)', 0]]) {
+      ctx.strokeStyle = style; ctx.beginPath();
+      for (let gx = gap / 2; gx < cv.width; gx += gap) { const X = Math.round(gx) + 0.5 + off; ctx.moveTo(X, 0); ctx.lineTo(X, cv.height); }
+      for (let gy = gap / 2; gy < cv.height; gy += gap) { const Y = Math.round(gy) + 0.5 + off; ctx.moveTo(0, Y); ctx.lineTo(cv.width, Y); }
+      ctx.stroke();
+    }
+  }
+
   function draw() {
     if (!img) return;
     updateInfo();
     ctx.clearRect(0, 0, cv.width, cv.height);
-    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    ctx.imageSmoothingQuality = 'medium';
+    drawWork(ctx, 0, 0, iw(), ih(), 0, 0, cv.width, cv.height, preview);
     const x = sel.x * scale, y = sel.y * scale, s = sel.s * scale;
-    ctx.fillStyle = 'rgba(20,18,15,0.55)';
+    ctx.fillStyle = gridOn ? 'rgba(20,18,15,0.2)' : 'rgba(20,18,15,0.55)';
     ctx.beginPath(); ctx.rect(0, 0, cv.width, cv.height); ctx.rect(x, y, s, s); ctx.fill('evenodd');
+    if (gridOn) drawGrid();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
     ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1;
     for (let i = 1; i < 3; i++) {
@@ -415,7 +528,7 @@
     const c = out.getContext('2d');
     c.fillStyle = '#fff'; c.fillRect(0, 0, W, H);
     c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
-    c.drawImage(img, sel.x, sel.y, sel.s, sel.s, Math.round((W-P)/2), Math.round((H-P)/2), P, P);
+    drawWork(c, sel.x, sel.y, sel.s, sel.s, Math.round((W-P)/2), Math.round((H-P)/2), P, P);
     return out;
   }
 
@@ -435,7 +548,7 @@
     // picture
     const f = sel.s / S;                                    // source px per mm
     c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
-    c.drawImage(img, sel.x + x0 * f, sel.y + y0 * f, wmm * f, hmm * f, mm(ox), mm(oy), mm(wmm), mm(hmm));
+    drawWork(c, sel.x + x0 * f, sel.y + y0 * f, wmm * f, hmm * f, mm(ox), mm(oy), mm(wmm), mm(hmm));
 
     // overlap strips: pale wash + dashed join line
     c.fillStyle = 'rgba(255,255,255,0.5)';
